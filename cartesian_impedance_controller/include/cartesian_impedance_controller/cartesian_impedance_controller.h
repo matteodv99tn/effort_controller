@@ -73,6 +73,37 @@ class CartesianImpedanceController
   ctrl::Vector6D m_target_wrench;
 
  private:
+  // Struct to hold data for computeTorque updates to avoid repeated allocations
+  struct UpdateData {
+    // Joint state variables
+    ctrl::VectorND q_null_space;
+    
+    // Jacobian related variables
+    ctrl::MatrixND jac;
+    ctrl::MatrixND jac_tran_pseudo_inverse;
+
+    KDL::JntSpaceInertiaMatrix M; // mass matrix
+    
+    // Motion error and task variables
+    ctrl::VectorND tau_task;
+    ctrl::VectorND tau_null;
+    ctrl::VectorND tau_ext;
+    ctrl::VectorND tau_task_old;
+    ctrl::VectorND tau;
+    
+    KDL::JntArray tau_coriolis;
+     KDL::JntArray tau_gravity;
+    
+    // Torque computation variables
+    ctrl::VectorND stiffness_torque;
+    ctrl::VectorND damping_torque;
+    
+    // Temporary variables for computation
+    Eigen::VectorXd j_tran_lambda_jdot_qdot;
+  };
+  
+  UpdateData _update_data;
+
   ctrl::Vector6D compensateGravity();
 
   void targetWrenchCallback(

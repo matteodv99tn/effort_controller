@@ -1,3 +1,4 @@
+#include "effort_controller_base/Utility.h"
 #include <cartesian_impedance_controller/cartesian_impedance_controller.h>
 
 namespace cartesian_impedance_controller {
@@ -165,6 +166,20 @@ CartesianImpedanceController::on_activate(
   m_logger = XBot::MatLogger2::MakeLogger("/tmp/cart_impedance_log");
   m_logger->set_buffer_mode(XBot::VariableBuffer::Mode::circular_buffer);
 #endif
+
+  _update_data.q_null_space = ctrl::VectorND(Base::m_joint_number);
+  _update_data.M = KDL::JntSpaceInertiaMatrix(Base::m_joint_number);
+
+  // Initialize the torque vectors
+  _update_data.tau_task = ctrl::VectorND(Base::m_joint_number);
+  _update_data.tau_null = ctrl::VectorND(Base::m_joint_number);
+  _update_data.tau_ext = ctrl::VectorND(Base::m_joint_number);
+  _update_data.tau_task_old = ctrl::VectorND(Base::m_joint_number);
+  _update_data.tau = ctrl::VectorND(Base::m_joint_number);
+
+  _update_data.tau_coriolis = KDL::JntArray(Base::m_joint_number);
+  _update_data.tau_gravity = KDL::JntArray(Base::m_joint_number);
+
   return rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::
       CallbackReturn::SUCCESS;
 }
@@ -238,51 +253,43 @@ ctrl::Vector6D CartesianImpedanceController::computeMotionError() {
 }
 
 ctrl::VectorND CartesianImpedanceController::computeTorque() {
-  // Redefine joints velocities in Eigen format
-  ctrl::VectorND q = Base::m_joint_positions.data;
-  ctrl::VectorND q_dot = Base::m_joint_velocities.data;
-  ctrl::VectorND q_null_space(Base::m_joint_number);
+  const auto& q = Base::m_joint_positions.data;
+  const auto& q_dot = Base::m_joint_velocities.data;
 
   // Compute the forward kinematics
   Base::m_fk_solver->JntToCart(Base::m_joint_positions, m_current_frame);
 
-  debug_msg::msg::Debug debug_msg;
 
   // Compute the jacobian
   Base::m_jnt_to_jac_solver->JntToJac(Base::m_joint_positions,
                                       Base::m_jacobian);
 
   // Compute the pseudo-inverse of the jacobian
-  ctrl::MatrixND jac = Base::m_jacobian.data;
-  ctrl::MatrixND jac_tran_pseudo_inverse;
+  const auto& jac = Base::m_jacobian.data;
+  auto& jac_tran_pseudo_inverse =_update_data.jac_tran_pseudo_inverse;
 
   pseudoInverse(jac.transpose(), &jac_tran_pseudo_inverse);
 
-  KDL::JntSpaceInertiaMatrix M(Base::m_joint_number);
+  auto& M = _update_data.M;
   m_dyn_solver->JntToMass(Base::m_joint_positions, M);
-  Eigen::MatrixXd Lambda = (jac * M.data.inverse() * jac.transpose()).inverse();
+  ctrl::Matrix6D Lambda = (jac * M.data.inverse() * jac.transpose()).inverse();
 
   // Compute the motion error
-  ctrl::Vector6D motion_error = computeMotionError();
-
-  // Initialize the torque vectors
-  ctrl::VectorND tau_task(Base::m_joint_number), tau_null(Base::m_joint_number),
-      tau_ext(Base::m_joint_number), tau_task_old(Base::m_joint_number),
-      tau(Base::m_joint_number);
+  const ctrl::Vector6D motion_error = computeMotionError();
 
   // init tau to zero
-  tau.setZero();
-  tau_ext.setZero();
-  tau_task_old.setZero();
-  tau_task.setZero();
-  tau_null.setZero();
+  _update_data.tau.setZero();
+  _update_data.tau_ext.setZero();
+  _update_data.tau_task_old.setZero();
+  _update_data.tau_task.setZero();
+  _update_data.tau_null.setZero();
 
   // Compute the stiffness and damping in the base link
   const auto base_link_stiffness =
       Base::displayInBaseLink(m_cartesian_stiffness, Base::m_end_effector_link);
 
-  Eigen::MatrixXd K_d = base_link_stiffness;
-  Eigen::VectorXd damping_correction = 3.0 * Eigen::VectorXd::Ones(6);
+  const auto& K_d = base_link_stiffness;
+  const ctrl::Vector6D damping_correction = ctrl::Vector6D::Ones() * 3.0;
   auto D_d = compute_correct_damping(Lambda, K_d, 1.0);
 
   // add a small damping correction to the diagonal of D_d to account for model
@@ -290,23 +297,24 @@ ctrl::VectorND CartesianImpedanceController::computeTorque() {
   for (int i = 3; i < 6; i++) {
     D_d(i, i) = D_d(i, i) + damping_correction(3);
   }
-  Eigen::VectorXd stiffness_torque = jac.transpose() * (K_d * motion_error);
-  Eigen::VectorXd damping_torque = jac.transpose() * -(D_d * (jac * q_dot));
+  _update_data.stiffness_torque = jac.transpose() * (K_d * motion_error);
+  _update_data.damping_torque = jac.transpose() * -(D_d * (jac * q_dot));
 
   // Compute the task torque
-  tau_task = stiffness_torque + damping_torque;
+  _update_data.tau_task = _update_data.stiffness_torque + _update_data.damping_torque;
 
-  KDL::JntArray tau_coriolis(Base::m_joint_number),
-      tau_gravity(Base::m_joint_number);
+  auto& tau_coriolis = _update_data.tau_coriolis;
+  auto& tau_gravity = _update_data.tau_gravity;
+
 
   if (m_compensate_gravity) {
     Base::m_dyn_solver->JntToGravity(Base::m_joint_positions, tau_gravity);
-    tau = tau + tau_gravity.data;
+    _update_data.tau = _update_data.tau + tau_gravity.data;
   }
   if (m_compensate_coriolis) {
     Base::m_dyn_solver->JntToCoriolis(Base::m_joint_positions,
                                       Base::m_joint_velocities, tau_coriolis);
-    tau = tau + tau_coriolis.data;
+    _update_data.tau = _update_data.tau + tau_coriolis.data;
   }
   // Computes the Jacobian derivative * q_dot, negligible for most of the robot
   if (m_compensate_dJdq) {
@@ -314,33 +322,32 @@ ctrl::VectorND CartesianImpedanceController::computeTorque() {
     KDL::Twist jac_dot_q_dot;
     Base::m_jnt_to_jac_dot_solver->JntToJacDot(q_in, jac_dot_q_dot);
     // convert KDL::Twist to Eigen::VectorXd
-    Eigen::VectorXd jac_dot_q_dot_eigen(6);
-    jac_dot_q_dot_eigen.head(3) << jac_dot_q_dot.vel.x(), jac_dot_q_dot.vel.y(),
-        jac_dot_q_dot.vel.z();
-    jac_dot_q_dot_eigen.tail(3) << jac_dot_q_dot.rot.x(), jac_dot_q_dot.rot.y(),
-        jac_dot_q_dot.rot.z();
-    Eigen::VectorXd j_tran_lambda_jdot_qdot =
+    ctrl::Vector6D jac_dot_q_dot_eigen;
+    jac_dot_q_dot_eigen.head(3) << jac_dot_q_dot.vel.x(), jac_dot_q_dot.vel.y(), jac_dot_q_dot.vel.z();
+    jac_dot_q_dot_eigen.tail(3) << jac_dot_q_dot.rot.x(), jac_dot_q_dot.rot.y(), jac_dot_q_dot.rot.z();
+    _update_data.j_tran_lambda_jdot_qdot =
         jac.transpose() * Lambda * jac_dot_q_dot_eigen;
-    tau = tau + j_tran_lambda_jdot_qdot;
+    _update_data.tau = _update_data.tau + _update_data.j_tran_lambda_jdot_qdot;
   }
 
   // Compute the null space torque
   if (m_null_space_stiffness > 1e-6) {
     // Compute dynamically consistent null space projector
-    tau_null =
+    _update_data.tau_null =
         (m_identity - jac.transpose() * Lambda * jac * M.data.inverse()) *
         (m_null_space_stiffness * (-q + m_q_ns) - m_null_space_damping * q_dot);
   } else {
-    tau_null = ctrl::VectorND::Zero(Base::m_joint_number);
+    _update_data.tau_null.setZero();
   }
 
+  const ctrl::Vector6D Force = K_d * motion_error - D_d * (jac * q_dot);
 #if DEBUG
-  Eigen::VectorXd Force = K_d * motion_error - D_d * (jac * q_dot);
+  debug_msg::msg::Debug debug_msg;
   for (int i = 0; i < 7; i++) {
-    debug_msg.stiffness_torque[i] = stiffness_torque(i);
-    debug_msg.damping_torque[i] = damping_torque(i);
+    debug_msg.stiffness_torque[i] = _update_data.stiffness_torque(i);
+    debug_msg.damping_torque[i] = _update_data.damping_torque(i);
     debug_msg.coriolis_torque[i] = tau_coriolis(i);
-    debug_msg.nullspace_torque[i] = tau_null(i);
+    debug_msg.nullspace_torque[i] = _update_data.tau_null(i);
     if (i < 6) {
       debug_msg.impedance_force[i] = Force(i);
     }
@@ -348,7 +355,6 @@ ctrl::VectorND CartesianImpedanceController::computeTorque() {
   m_data_publisher->publish(debug_msg);
 #endif
 #if LOGGING
-  Eigen::VectorXd Force = K_d * motion_error - D_d * (jac * q_dot);
   // lambda that computes condition number
   auto compute_condition_number = [](const Eigen::MatrixXd &matrix) {
     Eigen::JacobiSVD<Eigen::MatrixXd> svd(matrix);
@@ -358,21 +364,20 @@ ctrl::VectorND CartesianImpedanceController::computeTorque() {
   m_logger->add("condition_number mass", compute_condition_number(M.data));
   m_logger->add("condition_number jac", compute_condition_number(jac));
   for (int i = 0; i < 7; i++) {
-    m_logger->add("stiffness_" + std::to_string(i), stiffness_torque(i));
-    m_logger->add("damping_" + std::to_string(i), damping_torque(i));
+    m_logger->add("stiffness_" + std::to_string(i), _update_data.stiffness_torque(i));
+    m_logger->add("damping_" + std::to_string(i), _update_data.damping_torque(i));
     m_logger->add("coriolis_" + std::to_string(i), tau_coriolis(i));
-    m_logger->add("nullspace_" + std::to_string(i), tau_null(i));
+    m_logger->add("nullspace_" + std::to_string(i), _update_data.tau_null(i));
     if (i < 6) {
       m_logger->add("impedance_force_" + std::to_string(i), Force(i));
     }
   }
 #endif
   // Compute the torque to achieve the desired force
-  tau_ext = jac.transpose() * m_target_wrench;
+  _update_data.tau_ext = jac.transpose() * m_target_wrench;
+  _update_data.tau += _update_data.tau_task + _update_data.tau_null + _update_data.tau_ext;
 
-  tau += tau_task + tau_null + tau_ext;
-
-  return tau;
+  return _update_data.tau;
 }
 
 void CartesianImpedanceController::targetWrenchCallback(

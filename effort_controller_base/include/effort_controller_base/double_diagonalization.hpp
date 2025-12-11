@@ -1,5 +1,7 @@
 #include <Eigen/Dense>
 #include <iostream>
+
+#include "effort_controller_base/Utility.h"
 #pragma once
 // This function computes the damping matrix D_d as in A. Albu-Schaffer, C. Ott,
 // U. Frese and G. Hirzinger, "Cartesian impedance control of redundant robots:
@@ -14,16 +16,16 @@ diag_correction: damping correction to account for inertia inaccuracy
 */
 
 
-Eigen::MatrixXd compute_correct_damping(
-    const Eigen::MatrixXd &Lambda, const Eigen::MatrixXd &K_d,
+ctrl::Matrix6D compute_correct_damping(
+    const ctrl::Matrix6D &Lambda, const ctrl::Matrix6D &K_d,
     const double csi = 1.0,
     // default is zero
-    const Eigen::VectorXd diag_correction = Eigen::VectorXd::Zero(6)) {
-  Eigen::GeneralizedSelfAdjointEigenSolver<Eigen::MatrixXd> solver(K_d, Lambda);
+    const ctrl::Vector6D diag_correction = ctrl::Vector6D::Zero()) {
+  Eigen::GeneralizedSelfAdjointEigenSolver<ctrl::Matrix6D> solver(K_d, Lambda);
   if (solver.info() != Eigen::Success) {
     throw std::runtime_error("Eigen decomposition failed!");
   }
-  const Eigen::MatrixXd Q = solver.eigenvectors().transpose().inverse();
+  const ctrl::Matrix6D Q = solver.eigenvectors().transpose().inverse();
   //   std::cout << "Lambda \n"
   //             << Lambda << std::endl
   //             << "Q*Q.t \n"
@@ -32,7 +34,7 @@ Eigen::MatrixXd compute_correct_damping(
   //   eigenSolverLambda(Lambda); std::cout << "Lambda eigenvalues: \n"
   //             << eigenSolverLambda.eigenvalues() << std::endl;
 
-  const Eigen::MatrixXd K_d0 = solver.eigenvalues().asDiagonal();
+  const ctrl::Matrix6D K_d0 = solver.eigenvalues().asDiagonal();
   //   std::cout << "K_d " << K_d << std::endl;
   //   std::cout << "Q * K_d0 * Q.t " << Q * K_d0 * Q.transpose() << std::endl;
 
@@ -40,14 +42,14 @@ Eigen::MatrixXd compute_correct_damping(
   //   std::cout << "K_d0 eigenvalues: \n"
   //             << eigenSolver1.eigenvalues() << std::endl;
 
-  Eigen::MatrixXd correction = diag_correction.asDiagonal();
-  const Eigen::MatrixXd D_d0 = 2.0 * csi * K_d0.cwiseSqrt() + correction;
+  const ctrl::Matrix6D correction = diag_correction.asDiagonal();
+  const ctrl::Matrix6D D_d0 = 2.0 * csi * K_d0.cwiseSqrt() + correction;
   //   std::cout << "D_d0: \n" << D_d0 << std::endl;
   //   Eigen::SelfAdjointEigenSolver<const Eigen::MatrixXd> eigenSolver2(D_d0);
   //   std::cout << "D_d0 eigenvalues: \n"
   //             << eigenSolver2.eigenvalues() << std::endl;
 
-  const Eigen::MatrixXd D_d = Q * D_d0 * Q.transpose();
+  const ctrl::Matrix6D D_d = Q * D_d0 * Q.transpose();
   //   Eigen::SelfAdjointEigenSolver<const Eigen::MatrixXd> eigenSolver3(D_d);
   //   std::cout << "D_d eigenvalues: \n" << eigenSolver3.eigenvalues() <<
   //   std::endl;
